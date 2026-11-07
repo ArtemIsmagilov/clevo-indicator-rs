@@ -12,6 +12,21 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 const SHARED_SIZE: usize = 4096;
 
+/// Sentinel for "no duty pending/known" in the shared atomics.
+///
+/// A duty is always in `0..=100`, so a negative value cannot collide with a
+/// real 0 % command. The original C code stored `0` for both "none" and a
+/// manual 0 %, which made the menu item and the automatic curve ambiguous.
+const NO_DUTY: i32 = -1;
+
+fn duty_from_raw(raw: i32) -> Option<i32> {
+    (raw >= 0).then_some(raw)
+}
+
+fn duty_to_raw(value: Option<i32>) -> i32 {
+    value.unwrap_or(NO_DUTY)
+}
+
 #[repr(C)]
 struct SharedInfo {
     exit: AtomicI32,
@@ -24,6 +39,10 @@ struct SharedInfo {
     manual_next_fan_duty: AtomicI32,
     manual_prev_fan_duty: AtomicI32,
 }
+
+// The mapping must be large enough for the whole structure. This is checked at
+// compile time so growing `SharedInfo` cannot silently overflow the mapping.
+const _: () = assert!(std::mem::size_of::<SharedInfo>() <= SHARED_SIZE);
 
 /// A handle to the shared memory block.
 ///
@@ -66,9 +85,9 @@ impl Shared {
                 fan_duty: AtomicI32::new(0),
                 fan_rpms: AtomicI32::new(0),
                 auto_duty: AtomicI32::new(1),
-                auto_duty_val: AtomicI32::new(0),
-                manual_next_fan_duty: AtomicI32::new(0),
-                manual_prev_fan_duty: AtomicI32::new(0),
+                auto_duty_val: AtomicI32::new(NO_DUTY),
+                manual_next_fan_duty: AtomicI32::new(NO_DUTY),
+                manual_prev_fan_duty: AtomicI32::new(NO_DUTY),
             });
         }
 
@@ -125,27 +144,67 @@ impl Shared {
         self.0.auto_duty.store(value, Ordering::SeqCst);
     }
 
-    pub fn auto_duty_val(&self) -> i32 {
-        self.0.auto_duty_val.load(Ordering::SeqCst)
+    pub fn auto_duty_val(&self) -> Option<i32> {
+        duty_from_raw(self.0.auto_duty_val.load(Ordering::SeqCst))
     }
 
-    pub fn set_auto_duty_val(&self, value: i32) {
-        self.0.auto_duty_val.store(value, Ordering::SeqCst);
+    pub fn set_auto_duty_val(&self, value: Option<i32>) {
+        self.0
+            .auto_duty_val
+            .store(duty_to_raw(value), Ordering::SeqCst);
     }
 
-    pub fn manual_next_fan_duty(&self) -> i32 {
-        self.0.manual_next_fan_duty.load(Ordering::SeqCst)
+    pub fn manual_next_fan_duty(&self) -> Option<i32> {
+        duty_from_raw(self.0.manual_next_fan_duty.load(Ordering::SeqCst))
     }
 
-    pub fn set_manual_next_fan_duty(&self, value: i32) {
-        self.0.manual_next_fan_duty.store(value, Ordering::SeqCst);
+    pub fn set_manual_next_fan_duty(&self, value: Option<i32>) {
+        self.0
+            .manual_next_fan_duty
+            .store(duty_to_raw(value), Ordering::SeqCst);
     }
 
-    pub fn manual_prev_fan_duty(&self) -> i32 {
-        self.0.manual_prev_fan_duty.load(Ordering::SeqCst)
+    pub fn manual_prev_fan_duty(&self) -> Option<i32> {
+        duty_from_raw(self.0.manual_prev_fan_duty.load(Ordering::SeqCst))
     }
 
-    pub fn set_manual_prev_fan_duty(&self, value: i32) {
-        self.0.manual_prev_fan_duty.store(value, Ordering::SeqCst);
+    pub fn set_manual_prev_fan_duty(&self, value: Option<i32>) {
+        self.0
+            .manual_prev_fan_duty
+            .store(duty_to_raw(value), Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duty_from_raw, duty_to_raw, Shared, NO_DUTY};
+
+    #[test]
+    fn sentinel_distinguishes_zero_from_none() {
+        assert_eq!(duty_from_raw(NO_DUTY), None);
+        assert_eq!(duty_from_raw(0), Some(0));
+        assert_eq!(duty_from_raw(100), Some(100));
+        assert_eq!(duty_to_raw(None), NO_DUTY);
+        assert_eq!(duty_to_raw(Some(0)), 0);
+    }
+
+    #[test]
+    fn shared_duty_fields_round_trip() {
+        let shared = Shared::create().unwrap();
+
+        shared.set_manual_next_fan_duty(Some(0));
+        assert_eq!(shared.manual_next_fan_duty(), Some(0));
+        shared.set_manual_next_fan_duty(None);
+        assert_eq!(shared.manual_next_fan_duty(), None);
+
+        shared.set_auto_duty_val(Some(0));
+        assert_eq!(shared.auto_duty_val(), Some(0));
+        shared.set_auto_duty_val(None);
+        assert_eq!(shared.auto_duty_val(), None);
+
+        shared.set_manual_prev_fan_duty(Some(0));
+        assert_eq!(shared.manual_prev_fan_duty(), Some(0));
+        shared.set_manual_prev_fan_duty(None);
+        assert_eq!(shared.manual_prev_fan_duty(), None);
     }
 }

@@ -158,12 +158,13 @@ pub fn run(shared: Shared, worker_pid: Pid) -> Result<(), AppError> {
         if !entry.label.is_empty() {
             let menu_weak = menu_weak.clone();
             let option = entry.option;
+            let item_type = entry.item_type;
             let action = entry.action;
             item.connect_activate(move |_| match action {
                 Action::SetFan => {
-                    set_fan(shared, option);
+                    set_fan(shared, item_type, option);
                     if let Some(menu) = menu_weak.upgrade() {
-                        toggle_menuitems(&menu, option);
+                        toggle_menuitems(&menu, shared);
                     }
                 }
                 Action::Quit => {
@@ -193,7 +194,7 @@ pub fn run(shared: Shared, worker_pid: Pid) -> Result<(), AppError> {
         glib::ControlFlow::Continue
     });
 
-    toggle_menuitems(&menu, shared.fan_duty());
+    toggle_menuitems(&menu, shared);
 
     gtk::main();
 
@@ -282,30 +283,81 @@ fn update(indicator: &Indicator, shared: Shared, last_temp: &mut i32, last_icon:
     }
 }
 
-fn set_fan(shared: Shared, fan_duty: i32) {
-    if fan_duty == 0 {
-        log::info!("clicked on fan duty auto");
-        shared.set_auto_duty(1);
-        shared.set_auto_duty_val(0);
-        shared.set_manual_next_fan_duty(0);
-    } else {
-        log::info!("clicked on fan duty: {fan_duty}");
-        shared.set_auto_duty(0);
-        shared.set_auto_duty_val(0);
-        shared.set_manual_next_fan_duty(fan_duty);
+fn set_fan(shared: Shared, item_type: ItemType, fan_duty: i32) {
+    match item_type {
+        ItemType::Auto => {
+            log::info!("clicked on fan duty auto");
+            // Clear the pending manual command before enabling AUTO so the
+            // worker cannot apply a stale manual duty for one poll.
+            shared.set_manual_next_fan_duty(None);
+            shared.set_manual_prev_fan_duty(None);
+            shared.set_auto_duty_val(None);
+            shared.set_auto_duty(1);
+        }
+        ItemType::Manual => {
+            log::info!("clicked on fan duty: {fan_duty}");
+            // AUTO may have changed the fans since the last manual command, so
+            // forget the previous value and force this click to be written
+            // even when it equals the last manually selected duty.
+            shared.set_manual_prev_fan_duty(None);
+            shared.set_manual_next_fan_duty(Some(fan_duty));
+            shared.set_auto_duty_val(None);
+            shared.set_auto_duty(0);
+        }
+        ItemType::Na => {}
     }
 }
 
-fn toggle_menuitems(menu: &gtk::Menu, fan_duty: i32) {
+fn toggle_menuitems(menu: &gtk::Menu, shared: Shared) {
+    let auto_mode = shared.auto_duty() == 1;
+    let manual_duty = shared.manual_next_fan_duty();
+
     for (child, entry) in menu.children().iter().zip(MENU.iter()) {
         let Some(item) = child.downcast_ref::<gtk::MenuItem>() else {
             continue;
         };
-        let sensitive = if fan_duty == 0 {
+        let sensitive = if auto_mode {
             entry.item_type != ItemType::Auto
         } else {
-            entry.item_type != ItemType::Manual || entry.option != fan_duty
+            entry.item_type != ItemType::Manual || Some(entry.option) != manual_duty
         };
         item.set_sensitive(sensitive);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{set_fan, ItemType};
+    use crate::shared::Shared;
+
+    #[test]
+    fn manual_zero_percent_does_not_enable_auto() {
+        let shared = Shared::create().unwrap();
+
+        set_fan(shared, ItemType::Manual, 0);
+
+        assert_eq!(shared.auto_duty(), 0);
+        assert_eq!(shared.manual_next_fan_duty(), Some(0));
+        assert_eq!(shared.manual_prev_fan_duty(), None);
+    }
+
+    #[test]
+    fn same_manual_duty_after_auto_forces_a_rewrite() {
+        let shared = Shared::create().unwrap();
+
+        // First manual selection, then the worker records what it wrote.
+        set_fan(shared, ItemType::Manual, 50);
+        shared.set_manual_prev_fan_duty(Some(50));
+
+        // AUTO takes over and changes the fans.
+        set_fan(shared, ItemType::Auto, 0);
+        shared.set_auto_duty_val(Some(75));
+
+        // The user selects 50 % again. The stale `prev = 50` must not make the
+        // worker skip the write.
+        set_fan(shared, ItemType::Manual, 50);
+        assert_eq!(shared.auto_duty(), 0);
+        assert_eq!(shared.manual_next_fan_duty(), Some(50));
+        assert_eq!(shared.manual_prev_fan_duty(), None);
     }
 }

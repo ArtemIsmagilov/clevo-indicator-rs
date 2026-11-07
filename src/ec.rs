@@ -5,7 +5,9 @@
 //! granted access to the command/status and data ports, after which the safe
 //! methods can be used freely.
 
+use std::cell::Cell;
 use std::io;
+use std::marker::PhantomData;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -53,15 +55,23 @@ pub enum EcError {
     /// A duty outside the allowed range was requested.
     #[error("invalid fan duty {0}, expected 0..=100")]
     InvalidDuty(i32),
+
+    /// A fan other than 1 or 2 was requested.
+    #[error("invalid fan number {0}, expected 1 or 2")]
+    InvalidFan(i32),
 }
 
 /// A handle to the Clevo Embedded Controller.
 ///
 /// The constructor calls `ioperm(2)`; every method is safe because the struct
 /// can only exist after that call succeeded.
+///
+/// The handle is deliberately `!Sync`: an EC command is a multi-step port
+/// sequence, so two threads must never interleave `in`/`out` operations on the
+/// same controller.
 #[derive(Debug)]
 pub struct Ec {
-    _private: (),
+    _private: PhantomData<Cell<()>>,
 }
 
 impl Ec {
@@ -78,7 +88,9 @@ impl Ec {
                 return Err(io::Error::last_os_error().into());
             }
         }
-        Ok(Self { _private: () })
+        Ok(Self {
+            _private: PhantomData,
+        })
     }
 
     pub fn cpu_temp(&self) -> Result<i32, EcError> {
@@ -114,6 +126,9 @@ impl Ec {
     pub fn write_fan_duty(&self, duty_percentage: i32, fan_number: i32) -> Result<(), EcError> {
         if !(0..=100).contains(&duty_percentage) {
             return Err(EcError::InvalidDuty(duty_percentage));
+        }
+        if !matches!(fan_number, 1 | 2) {
+            return Err(EcError::InvalidFan(fan_number));
         }
         let value = (duty_percentage as f64 / 100.0 * 255.0) as u8;
         self.io_do(0x99, fan_number as u16, value)
@@ -237,54 +252,55 @@ pub fn calculate_fan_rpms(raw_rpm_high: i32, raw_rpm_low: i32) -> i32 {
 
 /// The aggressive auto fan curve from the original program.
 ///
-/// Returns the next duty in percent, or `0` when no change is needed. The
-/// `0` sentinel is part of the original protocol between the curve and the
-/// worker loop.
-pub fn auto_duty_adjust(cpu_temp: i32, gpu_temp: i32, duty: i32) -> i32 {
+/// Returns `Some(next_duty)` when the fan duty should change, or `None` when
+/// the current duty is already appropriate. `Some(0)` is a real command to
+/// stop the fans, deliberately distinct from `None`: the original C code used
+/// `0` for both, so the worker could never let the automatic curve reach 0 %.
+pub fn auto_duty_adjust(cpu_temp: i32, gpu_temp: i32, duty: i32) -> Option<i32> {
     let temp = cpu_temp.max(gpu_temp);
 
     if temp >= 80 && duty < 50 {
-        return 75;
+        return Some(75);
     }
     if temp >= 70 && duty < 50 {
-        return 50;
+        return Some(50);
     }
     if temp >= 60 && duty < 30 {
-        return 30;
+        return Some(30);
     }
     if temp >= 55 && duty < 25 {
-        return 25;
+        return Some(25);
     }
     if temp >= 40 && duty < 20 {
-        return 20;
+        return Some(20);
     }
     if temp >= 30 && duty < 10 {
-        return 10;
+        return Some(10);
     }
 
     if temp <= 15 && duty > 0 {
-        return 0;
+        return Some(0);
     }
     if temp <= 25 && duty > 10 {
-        return 10;
+        return Some(10);
     }
     if temp <= 35 && duty > 15 {
-        return 15;
+        return Some(15);
     }
     if temp <= 45 && duty > 20 {
-        return 20;
+        return Some(20);
     }
     if temp <= 55 && duty > 25 {
-        return 25;
+        return Some(25);
     }
     if temp <= 65 && duty > 30 {
-        return 30;
+        return Some(30);
     }
     if temp <= 75 && duty > 50 {
-        return 50;
+        return Some(50);
     }
 
-    0
+    None
 }
 
 #[cfg(test)]
@@ -306,17 +322,25 @@ mod tests {
 
     #[test]
     fn auto_curve_steps_up() {
-        assert_eq!(auto_duty_adjust(85, 50, 0), 75);
-        assert_eq!(auto_duty_adjust(70, 50, 30), 50);
-        assert_eq!(auto_duty_adjust(60, 50, 20), 30);
-        assert_eq!(auto_duty_adjust(30, 20, 0), 10);
+        assert_eq!(auto_duty_adjust(85, 50, 0), Some(75));
+        assert_eq!(auto_duty_adjust(70, 50, 30), Some(50));
+        assert_eq!(auto_duty_adjust(60, 50, 20), Some(30));
+        assert_eq!(auto_duty_adjust(30, 20, 0), Some(10));
     }
 
     #[test]
     fn auto_curve_steps_down() {
-        assert_eq!(auto_duty_adjust(30, 30, 30), 15);
-        assert_eq!(auto_duty_adjust(20, 20, 30), 10);
-        assert_eq!(auto_duty_adjust(10, 10, 30), 0);
-        assert_eq!(auto_duty_adjust(85, 50, 75), 0);
+        assert_eq!(auto_duty_adjust(30, 30, 30), Some(15));
+        assert_eq!(auto_duty_adjust(20, 20, 30), Some(10));
+        assert_eq!(auto_duty_adjust(10, 10, 30), Some(0));
+        assert_eq!(auto_duty_adjust(85, 50, 75), None);
+    }
+
+    #[test]
+    fn auto_curve_distinguishes_zero_from_no_change() {
+        // `Some(0)` must stop the fans; `None` must leave the current duty
+        // alone. The original C code returned 0 for both cases.
+        assert_eq!(auto_duty_adjust(10, 10, 30), Some(0));
+        assert_eq!(auto_duty_adjust(40, 40, 20), None);
     }
 }

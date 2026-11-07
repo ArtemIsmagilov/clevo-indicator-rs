@@ -90,11 +90,17 @@ fn load_ec_sys_module() {
     // `env_clear` is security-critical: the worker is root and inherited the
     // caller's environment. Without it, `PATH`, `LD_PRELOAD` or
     // `MODPROBE_OPTIONS` could make a privileged `modprobe` execute
-    // user-controlled code. `output()` also keeps stdout/stderr out of
-    // user-controlled file descriptors.
+    // user-controlled code. A fixed, root-owned `PATH` is restored afterwards
+    // so `install` rules in modprobe.d can still find system helpers.
+    // `output()` also keeps stdout/stderr out of user-controlled file
+    // descriptors.
     match Command::new(modprobe)
         .arg("ec_sys")
         .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
         .current_dir("/")
         .output()
     {
@@ -111,11 +117,25 @@ fn load_ec_sys_module() {
     }
 }
 
-fn apply_manual_duty(ec: &Ec, shared: &Shared) {
-    let new_fan_duty = shared.manual_next_fan_duty();
-    if new_fan_duty == 0 || new_fan_duty == shared.manual_prev_fan_duty() {
-        return;
+/// Returns the manual duty that still needs to be written, if any.
+///
+/// `Some(0)` is a valid manual command; only `None` means "nothing pending".
+fn pending_manual_duty(shared: &Shared) -> Option<i32> {
+    if shared.auto_duty() == 1 {
+        return None;
     }
+
+    let duty = shared.manual_next_fan_duty()?;
+    if shared.manual_prev_fan_duty() == Some(duty) {
+        return None;
+    }
+    Some(duty)
+}
+
+fn apply_manual_duty(ec: &Ec, shared: &Shared) {
+    let Some(new_fan_duty) = pending_manual_duty(shared) else {
+        return;
+    };
 
     // Fan 1 and fan 2 are independent controllers; try both even if the first
     // one fails.
@@ -126,7 +146,7 @@ fn apply_manual_duty(ec: &Ec, shared: &Shared) {
         log::warn!("failed to set fan 2 duty to {new_fan_duty}%: {err}");
     }
 
-    shared.set_manual_prev_fan_duty(new_fan_duty);
+    shared.set_manual_prev_fan_duty(Some(new_fan_duty));
 }
 
 fn read_ec_sys(shared: &Shared) -> Result<(), AppError> {
@@ -166,15 +186,23 @@ fn read_reg(file: &File, offset: usize) -> io::Result<u8> {
     Ok(byte[0])
 }
 
-fn apply_auto_duty(ec: &Ec, shared: &Shared) {
+/// Returns the automatic duty that still needs to be written, if any.
+fn pending_auto_duty(shared: &Shared) -> Option<i32> {
     if shared.auto_duty() != 1 {
-        return;
+        return None;
     }
 
-    let next_duty = ec::auto_duty_adjust(shared.cpu_temp(), shared.gpu_temp(), shared.fan_duty());
-    if next_duty == 0 || next_duty == shared.auto_duty_val() {
-        return;
+    let duty = ec::auto_duty_adjust(shared.cpu_temp(), shared.gpu_temp(), shared.fan_duty())?;
+    if shared.auto_duty_val() == Some(duty) {
+        return None;
     }
+    Some(duty)
+}
+
+fn apply_auto_duty(ec: &Ec, shared: &Shared) {
+    let Some(next_duty) = pending_auto_duty(shared) else {
+        return;
+    };
 
     let fan1 = ec.write_fan_duty(next_duty, 1);
     let fan2 = ec.write_fan_duty(next_duty, 2);
@@ -196,14 +224,72 @@ fn apply_auto_duty(ec: &Ec, shared: &Shared) {
 
     // Record the target even if a write failed, otherwise a permanently
     // missing second fan would make us retry and log on every poll.
-    shared.set_auto_duty_val(next_duty);
+    shared.set_auto_duty_val(Some(next_duty));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_reg;
+    use super::{pending_auto_duty, pending_manual_duty, read_reg};
+    use crate::shared::Shared;
     use std::fs::{self, File};
     use std::io::Write;
+
+    #[test]
+    fn manual_zero_percent_is_a_real_command() {
+        let shared = Shared::create().unwrap();
+        shared.set_auto_duty(0);
+        shared.set_manual_next_fan_duty(Some(0));
+        shared.set_manual_prev_fan_duty(None);
+
+        assert_eq!(pending_manual_duty(&shared), Some(0));
+    }
+
+    #[test]
+    fn manual_duty_is_not_rewritten_until_it_changes() {
+        let shared = Shared::create().unwrap();
+        shared.set_auto_duty(0);
+        shared.set_manual_next_fan_duty(Some(50));
+        shared.set_manual_prev_fan_duty(Some(50));
+
+        assert_eq!(pending_manual_duty(&shared), None);
+    }
+
+    #[test]
+    fn manual_is_ignored_in_auto_mode() {
+        let shared = Shared::create().unwrap();
+        shared.set_auto_duty(1);
+        shared.set_manual_next_fan_duty(Some(50));
+        shared.set_manual_prev_fan_duty(None);
+
+        assert_eq!(pending_manual_duty(&shared), None);
+    }
+
+    #[test]
+    fn auto_curve_can_command_zero() {
+        let shared = Shared::create().unwrap();
+        shared.set_auto_duty(1);
+        shared.set_cpu_temp(10);
+        shared.set_gpu_temp(10);
+        shared.set_fan_duty(30);
+        shared.set_auto_duty_val(None);
+
+        assert_eq!(pending_auto_duty(&shared), Some(0));
+
+        // Once 0 % has been written, the same target is not repeated.
+        shared.set_auto_duty_val(Some(0));
+        assert_eq!(pending_auto_duty(&shared), None);
+    }
+
+    #[test]
+    fn auto_is_ignored_in_manual_mode() {
+        let shared = Shared::create().unwrap();
+        shared.set_auto_duty(0);
+        shared.set_cpu_temp(90);
+        shared.set_gpu_temp(90);
+        shared.set_fan_duty(0);
+
+        assert_eq!(pending_auto_duty(&shared), None);
+    }
 
     #[test]
     fn reads_registers_by_offset() {

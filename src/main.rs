@@ -131,7 +131,7 @@ fn run() -> Result<ExitCode, AppError> {
         return Ok(ExitCode::FAILURE);
     }
 
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<_> = env::args_os().collect();
 
     if args.len() <= 1 {
         if display_available() {
@@ -139,19 +139,26 @@ fn run() -> Result<ExitCode, AppError> {
         } else {
             Ok(dump_fan(&ec::Ec::open()?)?)
         }
-    } else if args[1].starts_with('-') {
-        print!("\n{HELP}");
-        Ok(dump_fan(&ec::Ec::open()?)?)
     } else {
-        match args[1].parse::<i32>() {
-            Ok(value) if (0..=100).contains(&value) => Ok(test_fan(&ec::Ec::open()?, value)?),
-            Ok(value) => {
-                println!("invalid fan duty {value}!");
-                Ok(ExitCode::FAILURE)
-            }
-            Err(_) => {
-                println!("invalid fan duty {}!", args[1]);
-                Ok(ExitCode::FAILURE)
+        // `args_os` never panics on non-UTF-8 arguments (unlike `env::args`).
+        // For an unrecognised byte sequence `to_string_lossy` yields U+FFFD,
+        // which simply fails to parse and is reported as an invalid duty.
+        let arg = args[1].to_string_lossy();
+
+        if arg.starts_with('-') {
+            print!("\n{HELP}");
+            Ok(dump_fan(&ec::Ec::open()?)?)
+        } else {
+            match arg.parse::<i32>() {
+                Ok(value) if (0..=100).contains(&value) => Ok(test_fan(&ec::Ec::open()?, value)?),
+                Ok(value) => {
+                    println!("invalid fan duty {value}!");
+                    Ok(ExitCode::FAILURE)
+                }
+                Err(_) => {
+                    println!("invalid fan duty {}!", arg);
+                    Ok(ExitCode::FAILURE)
+                }
             }
         }
     }
@@ -159,6 +166,12 @@ fn run() -> Result<ExitCode, AppError> {
 
 /// Starts the UI process and the EC worker, then waits for the worker.
 fn run_gui() -> Result<ExitCode, AppError> {
+    // Fail early, like the C version's `ec_init()`, if the binary was started
+    // without the setuid bit. The authoritative check still happens in the
+    // worker, because effective root does not by itself guarantee
+    // `CAP_SYS_RAWIO`.
+    process::require_root()?;
+
     let parent_pid = Pid::this();
     let shared = shared::Shared::create()?;
 
