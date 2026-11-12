@@ -131,8 +131,13 @@ make uninstall
 ```shell
 clevo-indicator-rs            # индикатор в трее
 clevo-indicator-rs -?         # справка
-clevo-indicator-rs 60         # вручную выставить 60 % (0..100)
+clevo-indicator-rs 60         # вручную выставить 60 % (0..100) обоим вентиляторам
+clevo-indicator-rs 60 cpu     # вручную выставить 60 % только вентилятору CPU
+clevo-indicator-rs 60 gpu     # вручную выставить 60 % только вентилятору GPU
 ```
+
+Вентилятор CPU — это EC fan 1 (`FAN`), вентилятор GPU — fan 2 (`FA2`).
+Без аргумента `cpu`/`gpu` значение применяется к обоим вентиляторам.
 
 Без `DISPLAY` (например, по SSH) программа просто выводит показания датчиков:
 

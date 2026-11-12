@@ -69,13 +69,16 @@ pub enum AppError {
 }
 
 const HELP: &str = "\
-Usage: clevo-indicator-rs [fan-duty-percentage]
+Usage: clevo-indicator-rs [fan-duty-percentage [cpu|gpu]]
 
 Dump/Control fan duty on Clevo laptops. Display indicator by default.
 
 Arguments:
-  [fan-duty-percentage]\t\tTarget fan duty in percentage, from 20 to 100
+  [fan-duty-percentage]\t\tTarget fan duty in percentage, from 0 to 100
+  [cpu|gpu]\t\t\tApply the duty only to the CPU or GPU fan
   -?\t\t\t\tDisplay this help and exit
+
+Without the optional cpu/gpu argument the duty is applied to both fans.
 
 Without arguments this program should attempt to display an indicator in
 the Ubuntu tray area for fan information display and control. The indicator
@@ -134,33 +137,63 @@ fn run() -> Result<ExitCode, AppError> {
     let args: Vec<_> = env::args_os().collect();
 
     if args.len() <= 1 {
-        if display_available() {
+        return if display_available() {
             run_gui()
         } else {
             Ok(dump_fan(&ec::Ec::open()?)?)
-        }
-    } else {
-        // `args_os` never panics on non-UTF-8 arguments (unlike `env::args`).
-        // For an unrecognised byte sequence `to_string_lossy` yields U+FFFD,
-        // which simply fails to parse and is reported as an invalid duty.
-        let arg = args[1].to_string_lossy();
+        };
+    }
 
-        if arg.starts_with('-') {
-            print!("\n{HELP}");
-            Ok(dump_fan(&ec::Ec::open()?)?)
-        } else {
-            match arg.parse::<i32>() {
-                Ok(value) if (0..=100).contains(&value) => Ok(test_fan(&ec::Ec::open()?, value)?),
-                Ok(value) => {
-                    println!("invalid fan duty {value}!");
-                    Ok(ExitCode::FAILURE)
-                }
-                Err(_) => {
-                    println!("invalid fan duty {}!", arg);
-                    Ok(ExitCode::FAILURE)
+    if args.len() > 3 {
+        print!("\n{HELP}");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    // `args_os` never panics on non-UTF-8 arguments (unlike `env::args`).
+    // For an unrecognised byte sequence `to_string_lossy` yields U+FFFD,
+    // which simply fails to parse and is reported as an invalid value.
+    let arg = args[1].to_string_lossy();
+
+    if arg.starts_with('-') {
+        print!("\n{HELP}");
+        return Ok(dump_fan(&ec::Ec::open()?)?);
+    }
+
+    // Optional CPU/GPU fan selection: fan 1 is the CPU fan, fan 2 (`FA2`)
+    // is the GPU fan.
+    let fan = match args.get(2) {
+        Some(target) => {
+            let target = target.to_string_lossy();
+            match parse_fan(&target) {
+                Some(fan) => Some(fan),
+                None => {
+                    println!("invalid fan target {target}! expected cpu or gpu");
+                    return Ok(ExitCode::FAILURE);
                 }
             }
         }
+        None => None,
+    };
+
+    match arg.parse::<i32>() {
+        Ok(value) if (0..=100).contains(&value) => Ok(test_fan(&ec::Ec::open()?, value, fan)?),
+        Ok(value) => {
+            println!("invalid fan duty {value}!");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(_) => {
+            println!("invalid fan duty {}!", arg);
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Maps the optional `cpu`/`gpu` argument to an EC fan number.
+fn parse_fan(target: &str) -> Option<i32> {
+    match target {
+        "cpu" => Some(1),
+        "gpu" => Some(2),
+        _ => None,
     }
 }
 
@@ -212,10 +245,18 @@ fn dump_fan(ec: &ec::Ec) -> Result<ExitCode, ec::EcError> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn test_fan(ec: &ec::Ec, duty_percentage: i32) -> Result<ExitCode, AppError> {
-    println!("Change fans duty to {duty_percentage}%");
-    ec.write_fan_duty(duty_percentage, 1)?;
-    ec.write_fan_duty(duty_percentage, 2)?;
+fn test_fan(ec: &ec::Ec, duty_percentage: i32, fan: Option<i32>) -> Result<ExitCode, AppError> {
+    match fan {
+        Some(fan) => {
+            println!("Change fan {fan} duty to {duty_percentage}%");
+            ec.write_fan_duty(duty_percentage, fan)?;
+        }
+        None => {
+            println!("Change fans duty to {duty_percentage}%");
+            ec.write_fan_duty(duty_percentage, 1)?;
+            ec.write_fan_duty(duty_percentage, 2)?;
+        }
+    }
     println!();
     Ok(dump_fan(ec)?)
 }
@@ -282,9 +323,17 @@ fn comm_matches(comm: &str, proc_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::comm_matches;
+    use super::{comm_matches, parse_fan};
 
     const NAME: &str = "clevo-indicator";
+
+    #[test]
+    fn parses_fan_targets() {
+        assert_eq!(parse_fan("cpu"), Some(1));
+        assert_eq!(parse_fan("gpu"), Some(2));
+        assert_eq!(parse_fan("fan1"), None);
+        assert_eq!(parse_fan(""), None);
+    }
 
     #[test]
     fn matches_kernel_comm_line() {
