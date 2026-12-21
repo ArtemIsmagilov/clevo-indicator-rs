@@ -20,10 +20,34 @@ use crate::shared::Shared;
 use crate::signals::TerminationFlag;
 use crate::AppError;
 
-/// Poll interval, matching the original 200 ms.
+/// EC polling interval.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 const EC_SYS_PATH: &str = "/sys/kernel/debug/ec/ec0/io";
+
+/// Where sensor readings come from.
+enum SensorSource {
+    /// Kernel `ec_sys` debugfs interface, preferred when available.
+    Debugfs(File),
+    /// Direct EC port I/O, used when `ec_sys` is not built or not loaded.
+    Ports,
+}
+
+impl SensorSource {
+    fn open() -> Self {
+        if !Path::new(EC_SYS_PATH).exists() {
+            load_ec_sys_module();
+        }
+
+        match File::open(EC_SYS_PATH) {
+            Ok(file) => Self::Debugfs(file),
+            Err(err) => {
+                log::info!("unable to open {EC_SYS_PATH}: {err}; reading EC via I/O ports");
+                Self::Ports
+            }
+        }
+    }
+}
 
 /// Absolute locations of `modprobe`.
 ///
@@ -56,8 +80,8 @@ pub fn run(shared: Shared, parent_pid: Pid) -> Result<(), AppError> {
     // calls `ioperm(2)`, so after it drops privileges it has no way to touch
     // the EC ports even if it is compromised.
     let ec = Ec::open()?;
+    let sensors = SensorSource::open();
 
-    load_ec_sys_module();
     let terminate = TerminationFlag::install()?;
 
     while !terminate.is_set() && shared.exit() == 0 {
@@ -67,7 +91,7 @@ pub fn run(shared: Shared, parent_pid: Pid) -> Result<(), AppError> {
         }
 
         apply_manual_duty(&ec, &shared);
-        read_ec_sys(&shared)?;
+        refresh_sensors(&sensors, &ec, &shared);
         apply_auto_duty(&ec, &shared);
 
         sleep(POLL_INTERVAL);
@@ -83,7 +107,7 @@ fn load_ec_sys_module() {
         .copied()
         .find(|path| Path::new(path).is_file())
     else {
-        log::warn!("modprobe not found; load the ec_sys module manually");
+        log::debug!("modprobe not found; skipping ec_sys");
         return;
     };
 
@@ -106,14 +130,14 @@ fn load_ec_sys_module() {
     {
         Ok(output) if !output.status.success() => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            log::warn!(
+            log::debug!(
                 "modprobe ec_sys exited with {}: {}",
                 output.status,
                 stderr.trim()
             );
         }
         Ok(_) => {}
-        Err(err) => log::warn!("failed to run {modprobe} ec_sys: {err}"),
+        Err(err) => log::debug!("failed to run {modprobe} ec_sys: {err}"),
     }
 }
 
@@ -149,33 +173,46 @@ fn apply_manual_duty(ec: &Ec, shared: &Shared) {
     shared.set_manual_prev_fan_duty(Some(new_fan_duty));
 }
 
-fn read_ec_sys(shared: &Shared) -> Result<(), AppError> {
-    let file = File::open(EC_SYS_PATH)?;
+fn refresh_sensors(source: &SensorSource, ec: &Ec, shared: &Shared) {
+    match source {
+        SensorSource::Debugfs(file) => {
+            if let Err(err) = read_ec_sys(file, shared) {
+                log::warn!("unable to read EC from sysfs: {err}");
+            }
+        }
+        SensorSource::Ports => {
+            if let Err(err) = read_ec_ports(ec, shared) {
+                log::warn!("unable to read EC via ports: {err}");
+            }
+        }
+    }
+}
 
+fn read_ec_sys(file: &File, shared: &Shared) -> io::Result<()> {
     // The ec_sys debugfs file supports positional reads, and the kernel
     // translates every byte into one EC transaction. Reading the whole
     // 256-byte region would therefore issue 256 EC accesses every poll;
-    // fetch only the five registers actually used.
-    let reading = (|| -> io::Result<(u8, u8, u8, u8, u8)> {
-        Ok((
-            read_reg(&file, ec::EC_REG_CPU_TEMP)?,
-            read_reg(&file, ec::EC_REG_GPU_TEMP)?,
-            read_reg(&file, ec::EC_REG_FAN_DUTY)?,
-            read_reg(&file, ec::EC_REG_FAN_RPMS_HI)?,
-            read_reg(&file, ec::EC_REG_FAN_RPMS_LO)?,
-        ))
-    })();
+    // fetch only the three registers actually used.
+    let cpu_temp = read_reg(file, ec::EC_REG_CPU_TEMP)?;
+    let gpu_temp = read_reg(file, ec::EC_REG_GPU_TEMP)?;
+    let fan_duty = read_reg(file, ec::EC_REG_FAN_DUTY)?;
 
-    match reading {
-        Ok((cpu_temp, gpu_temp, fan_duty, rpm_hi, rpm_lo)) => {
-            shared.set_cpu_temp(cpu_temp as i32);
-            shared.set_gpu_temp(gpu_temp as i32);
-            shared.set_fan_duty(ec::calculate_fan_duty(fan_duty as i32));
-            shared.set_fan_rpms(ec::calculate_fan_rpms(rpm_hi as i32, rpm_lo as i32));
-        }
-        Err(err) => log::warn!("unable to read EC from sysfs: {err}"),
-    }
+    shared.set_cpu_temp(cpu_temp as i32);
+    shared.set_gpu_temp(gpu_temp as i32);
+    shared.set_fan_duty(ec::calculate_fan_duty(fan_duty as i32));
+    Ok(())
+}
 
+/// Fallback for kernels without `ec_sys`: query the same registers through
+/// the EC I/O ports already granted to the worker.
+fn read_ec_ports(ec: &Ec, shared: &Shared) -> Result<(), ec::EcError> {
+    let cpu_temp = ec.cpu_temp()?;
+    let gpu_temp = ec.gpu_temp()?;
+    let fan_duty = ec.fan_duty(1)?;
+
+    shared.set_cpu_temp(cpu_temp);
+    shared.set_gpu_temp(gpu_temp);
+    shared.set_fan_duty(fan_duty);
     Ok(())
 }
 

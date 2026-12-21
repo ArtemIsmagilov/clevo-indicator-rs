@@ -3,7 +3,7 @@ name = "clevo-indicator-rs"
 version = "0.1.2"
 edition = "2021"
 rust-version = "1.82"
-description = "Ubuntu fan control indicator for Clevo laptops"
+description = "Linux fan control indicator for Clevo laptops"
 license = "Unlicense"
 readme = "README.md"
 
@@ -15,13 +15,10 @@ path = "src/main.rs"
 libc = "0.2"
 gtk = "0.18"
 
-# 0.3 is the last binding release built against gtk 0.18.
-# `original` makes it link against libappindicator3 instead of
-# libayatana-appindicator3.
-appindicator3 = { version = "0.3", default-features = false, features = [
-  "original",
-  "v0_5",
-] }
+# `appindicator3` defaults to the maintained Ayatana backend, which is
+# packaged by both Ubuntu/Debian and Fedora. The `original` feature would
+# require the deprecated libappindicator3 instead.
+appindicator3 = { version = "0.3", default-features = false, features = ["v0_5"] }
 
 env_logger = "0.11"
 log = "0.4"

@@ -1,8 +1,7 @@
 //! Shared state between the UI process and the EC worker process.
 //!
-//! The C version uses a single `mmap(MAP_SHARED | MAP_ANONYMOUS)` block and
-//! `volatile` fields. Here the fields are atomics in the same kind of
-//! anonymously shared mapping, which is inherited across `fork(2)`.
+//! A single `mmap(MAP_SHARED | MAP_ANONYMOUS)` block holds atomics shared by
+//! both processes; the mapping is inherited across `fork(2)`.
 //!
 //! All `unsafe` code is confined to [`Shared::create`]. The resulting
 //! [`Shared`] handle is `Copy`, safe to send between threads and valid until
@@ -15,8 +14,7 @@ const SHARED_SIZE: usize = 4096;
 /// Sentinel for "no duty pending/known" in the shared atomics.
 ///
 /// A duty is always in `0..=100`, so a negative value cannot collide with a
-/// real 0 % command. The original C code stored `0` for both "none" and a
-/// manual 0 %, which made the menu item and the automatic curve ambiguous.
+/// real 0 % command and keeps "no duty" distinct from "set duty to 0 %".
 const NO_DUTY: i32 = -1;
 
 fn duty_from_raw(raw: i32) -> Option<i32> {
@@ -33,7 +31,6 @@ struct SharedInfo {
     cpu_temp: AtomicI32,
     gpu_temp: AtomicI32,
     fan_duty: AtomicI32,
-    fan_rpms: AtomicI32,
     auto_duty: AtomicI32,
     auto_duty_val: AtomicI32,
     manual_next_fan_duty: AtomicI32,
@@ -83,7 +80,6 @@ impl Shared {
                 cpu_temp: AtomicI32::new(0),
                 gpu_temp: AtomicI32::new(0),
                 fan_duty: AtomicI32::new(0),
-                fan_rpms: AtomicI32::new(0),
                 auto_duty: AtomicI32::new(1),
                 auto_duty_val: AtomicI32::new(NO_DUTY),
                 manual_next_fan_duty: AtomicI32::new(NO_DUTY),
@@ -126,14 +122,6 @@ impl Shared {
 
     pub fn set_fan_duty(&self, value: i32) {
         self.0.fan_duty.store(value, Ordering::SeqCst);
-    }
-
-    pub fn fan_rpms(&self) -> i32 {
-        self.0.fan_rpms.load(Ordering::SeqCst)
-    }
-
-    pub fn set_fan_rpms(&self, value: i32) {
-        self.0.fan_rpms.store(value, Ordering::SeqCst);
     }
 
     pub fn auto_duty(&self) -> i32 {

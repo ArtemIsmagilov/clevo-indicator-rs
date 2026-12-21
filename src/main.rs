@@ -3,15 +3,15 @@
 //! Rust port of `clevo-indicator.c` by AqD <iiiaqd@gmail.com>, based on the
 //! fan control code by Jonas Diemer.
 //!
-//! The program keeps the original two-process design:
+//! The program uses a two-process design:
 //!
 //! * the parent process runs as the desktop user and owns the GTK3 /
-//!   libappindicator UI;
+//!   Ayatana AppIndicator UI;
 //! * the forked child keeps effective root and talks to the Clevo EC;
 //! * both processes exchange state through a shared anonymous mapping.
 //!
 //! The executable must be installed setuid-root and started by the desktop
-//! user, just like the C version.
+//! user.
 //!
 //! `unsafe` is confined to three small modules:
 //!
@@ -40,16 +40,13 @@ use std::process::{id, ExitCode};
 use nix::unistd::Pid;
 use thiserror::Error;
 
-/// AppIndicator / D-Bus ID for the Rust build. Kept separate from
-/// [`PROC_NAME`] so the indicator identity differs from the C version.
+/// AppIndicator / D-Bus ID.
 pub const APP_ID: &str = "clevo-indicator-rs";
 
 /// Process name used by the single-instance guard.
 ///
-/// Linux truncates `/proc/<pid>/comm` to 15 bytes and the C version uses
-/// `clevo-indicator` as its name, so this must stay 15 characters or less and
-/// must match the C program. That way the C and Rust builds refuse to run at
-/// the same time and cannot poke the EC concurrently.
+/// Linux truncates `/proc/<pid>/comm` to 15 bytes, so this is the truncated
+/// form of the `clevo-indicator-rs` executable name.
 pub const PROC_NAME: &str = "clevo-indicator";
 
 /// Top-level error type for the binary.
@@ -81,7 +78,7 @@ Arguments:
 Without the optional cpu/gpu argument the duty is applied to both fans.
 
 Without arguments this program should attempt to display an indicator in
-the Ubuntu tray area for fan information display and control. The indicator
+the desktop tray area for fan information display and control. The indicator
 requires this program to have setuid=root flag but run from the desktop user
 , because a root user is not allowed to display a desktop indicator while a
 non-root user is not allowed to control Clevo EC (Embedded Controller that's
@@ -91,14 +88,13 @@ run:
     sudo chmod u+s  clevo-indicator-rs
 
 Note any fan duty change should take 1-2 seconds to come into effect - you
-can verify by the fan speed displayed on indicator icon and also louder fan
+can verify by the fan speed displayed on the indicator and also louder fan
 noise.
 
-In the indicator mode, this program would always attempt to load kernel
-module 'ec_sys', in order to query EC information from
-'/sys/kernel/debug/ec/ec0/io' instead of polling EC ports for readings,
-which may be more risky if interrupted or concurrently operated during the
-process.
+In the indicator mode, this program attempts to load kernel module 'ec_sys'
+to query EC information from '/sys/kernel/debug/ec/ec0/io'. If that module
+or debugfs file is unavailable, sensor readings fall back to direct EC port
+I/O.
 
 DO NOT MANIPULATE OR QUERY EC I/O PORTS WHILE THIS PROGRAM IS RUNNING.
 ";
@@ -122,8 +118,7 @@ fn init_logging() {
 
 fn run() -> Result<ExitCode, AppError> {
     // `check_proc_instances` skips our own PID, so any positive count means
-    // another indicator (C or Rust) is already running. Both builds share the
-    // truncated 15-byte `comm` name, hence they exclude each other.
+    // another instance is already running.
     if check_proc_instances(PROC_NAME) > 0 {
         println!("Multiple running instances!");
         if display_available() {
@@ -199,10 +194,9 @@ fn parse_fan(target: &str) -> Option<i32> {
 
 /// Starts the UI process and the EC worker, then waits for the worker.
 fn run_gui() -> Result<ExitCode, AppError> {
-    // Fail early, like the C version's `ec_init()`, if the binary was started
-    // without the setuid bit. The authoritative check still happens in the
-    // worker, because effective root does not by itself guarantee
-    // `CAP_SYS_RAWIO`.
+    // Fail early if the binary was started without the setuid bit. The
+    // authoritative check still happens in the worker, because effective root
+    // does not by itself guarantee `CAP_SYS_RAWIO`.
     process::require_root()?;
 
     let parent_pid = Pid::this();
@@ -262,14 +256,14 @@ fn test_fan(ec: &ec::Ec, duty_percentage: i32, fan: Option<i32>) -> Result<ExitC
 }
 
 fn display_available() -> bool {
-    env::var("DISPLAY")
-        .map(|display| !display.is_empty())
-        .unwrap_or(false)
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|var| env::var(var).is_ok_and(|value| !value.is_empty()))
 }
 
 /// Counts other running processes with the same `comm` name.
 ///
-/// Returns -1 when `/proc` cannot be read, matching the C implementation.
+/// Returns -1 when `/proc` cannot be read.
 fn check_proc_instances(proc_name: &str) -> i32 {
     let this_pid = id();
     let dir = match fs::read_dir("/proc") {
@@ -307,25 +301,14 @@ fn check_proc_instances(proc_name: &str) -> i32 {
     instance_count
 }
 
-/// Checks whether a `/proc/<pid>/comm` line names exactly `proc_name`.
-///
-/// The kernel truncates `comm` to 15 bytes, so the Rust binary
-/// (`clevo-indicator-rs`) appears as `clevo-indicator`, exactly like the C
-/// version. A longer name that merely starts with `proc_name` must not match.
+/// Checks whether a `/proc/<pid>/comm` line equals `proc_name`.
 fn comm_matches(comm: &str, proc_name: &str) -> bool {
-    comm.len() >= proc_name.len()
-        && comm.starts_with(proc_name)
-        && comm
-            .as_bytes()
-            .get(proc_name.len())
-            .is_none_or(|&byte| byte == b'\n' || byte == 0)
+    comm.trim_end_matches(|c| c == '\n' || c == '\0') == proc_name
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{comm_matches, parse_fan};
-
-    const NAME: &str = "clevo-indicator";
+    use super::{comm_matches, parse_fan, PROC_NAME};
 
     #[test]
     fn parses_fan_targets() {
@@ -337,16 +320,16 @@ mod tests {
 
     #[test]
     fn matches_kernel_comm_line() {
-        assert!(comm_matches("clevo-indicator\n", NAME));
-        assert!(comm_matches("clevo-indicator\0", NAME));
-        assert!(comm_matches("clevo-indicator", NAME));
+        assert!(comm_matches("clevo-indicator\n", PROC_NAME));
+        assert!(comm_matches("clevo-indicator\0", PROC_NAME));
+        assert!(comm_matches("clevo-indicator", PROC_NAME));
     }
 
     #[test]
-    fn rejects_longer_names() {
-        assert!(!comm_matches("clevo-indicator-rs\n", NAME));
-        assert!(!comm_matches("clevo-indicator2\n", NAME));
-        assert!(!comm_matches("clevo\n", NAME));
-        assert!(!comm_matches("", NAME));
+    fn rejects_other_names() {
+        assert!(!comm_matches("clevo-indicator-rs\n", PROC_NAME));
+        assert!(!comm_matches("clevo-indicator2\n", PROC_NAME));
+        assert!(!comm_matches("clevo\n", PROC_NAME));
+        assert!(!comm_matches("", PROC_NAME));
     }
 }

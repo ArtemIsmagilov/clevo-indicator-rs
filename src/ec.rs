@@ -31,8 +31,6 @@ pub const EC_REG_FAN_RPMS_LO: usize = 0xD1;
 pub const EC_REG_FA2_RPMS_HI: usize = 0xD2;
 pub const EC_REG_FA2_RPMS_LO: usize = 0xD3;
 
-pub const MAX_FAN_RPM: f64 = 4400.0;
-
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 compile_error!("Clevo EC access requires an x86 or x86_64 target");
 
@@ -250,12 +248,11 @@ pub fn calculate_fan_rpms(raw_rpm_high: i32, raw_rpm_low: i32) -> i32 {
     }
 }
 
-/// The aggressive auto fan curve from the original program.
+/// The aggressive auto fan curve.
 ///
 /// Returns `Some(next_duty)` when the fan duty should change, or `None` when
 /// the current duty is already appropriate. `Some(0)` is a real command to
-/// stop the fans, deliberately distinct from `None`: the original C code used
-/// `0` for both, so the worker could never let the automatic curve reach 0 %.
+/// stop the fans, deliberately distinct from `None`.
 pub fn auto_duty_adjust(cpu_temp: i32, gpu_temp: i32, duty: i32) -> Option<i32> {
     let temp = cpu_temp.max(gpu_temp);
 
@@ -339,7 +336,7 @@ mod tests {
     #[test]
     fn auto_curve_distinguishes_zero_from_no_change() {
         // `Some(0)` must stop the fans; `None` must leave the current duty
-        // alone. The original C code returned 0 for both cases.
+        // alone.
         assert_eq!(auto_duty_adjust(10, 10, 30), Some(0));
         assert_eq!(auto_duty_adjust(40, 40, 20), None);
     }

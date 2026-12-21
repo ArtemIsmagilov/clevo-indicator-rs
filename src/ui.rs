@@ -1,9 +1,7 @@
-//! GTK3 + libappindicator user interface.
+//! GTK3 + Ayatana AppIndicator user interface.
 //!
-//! This is a direct port of `main_ui_worker` from the C program: a tray
-//! indicator whose label shows the CPU temperature and whose icon reflects
-//! the fan RPM, plus a menu for switching between automatic and manual fan
-//! control.
+//! A tray indicator whose label shows the CPU temperature and fan speed,
+//! plus a menu for switching between automatic and manual fan control.
 //!
 //! No `unsafe` is used here: signal handling goes through a self-pipe watched
 //! by GLib and child reaping goes through safe `nix` wrappers.
@@ -17,15 +15,16 @@ use gtk::glib;
 use gtk::prelude::*;
 use nix::unistd::Pid;
 
-use crate::ec;
 use crate::process;
 use crate::shared::Shared;
 use crate::signals;
-use crate::{AppError, APP_ID, PROC_NAME};
+use crate::{AppError, APP_ID};
 
-/// How often the indicator label and icon are refreshed (the C code used
-/// `g_timeout_add(500, ...)`).
+/// How often the indicator label is refreshed.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Standard icon from the freedesktop theme, available on both Ubuntu and Fedora.
+const INDICATOR_ICON: &str = "media-optical";
 
 /// How often the UI checks whether the worker process is still alive.
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -130,8 +129,8 @@ const MENU: &[MenuEntry] = &[
 pub fn run(shared: Shared, worker_pid: Pid) -> Result<(), AppError> {
     log::info!("starting indicator");
 
-    // Drop effective root before creating any GUI objects, exactly like the
-    // original: only the desktop user may own an indicator.
+    // Drop effective root before creating any GUI objects: only the desktop
+    // user may own an indicator.
     process::drop_privileges()?;
 
     gtk::init().map_err(|_| AppError::Gtk)?;
@@ -178,19 +177,18 @@ pub fn run(shared: Shared, worker_pid: Pid) -> Result<(), AppError> {
     }
     menu.show_all();
 
-    let indicator = Indicator::new(APP_ID, "brasero", IndicatorCategory::Hardware);
+    let indicator = Indicator::new(APP_ID, INDICATOR_ICON, IndicatorCategory::Hardware);
     indicator.set_label("Init..", "XX");
     indicator.set_status(IndicatorStatus::Attention);
-    // The C code passes -2 (gint32); the binding exposes it as guint32.
+    // Negative ordering keeps the indicator near the start of the tray.
     indicator.set_ordering_index((-2i32) as u32);
     indicator.set_title(Some("Clevo"));
     indicator.set_menu(Some(&menu));
 
     let update_indicator = indicator.clone();
-    let mut last_temp = i32::MIN;
-    let mut last_icon = i32::MIN;
+    let mut last_label = String::from("Init..");
     glib::timeout_add_local(UPDATE_INTERVAL, move || {
-        update(&update_indicator, shared, &mut last_temp, &mut last_icon);
+        update(&update_indicator, shared, &mut last_label);
         glib::ControlFlow::Continue
     });
 
@@ -213,7 +211,7 @@ pub fn show_multiple_instances_dialog() -> Result<(), AppError> {
         gtk::DialogFlags::empty(),
         gtk::MessageType::Error,
         gtk::ButtonsType::Close,
-        &format!("Multiple running instances of {PROC_NAME}!"),
+        &format!("Multiple running instances of {APP_ID}!"),
     );
     dialog.run();
     dialog.close();
@@ -262,24 +260,17 @@ fn watch_worker(shared: Shared, worker_pid: Pid) {
     });
 }
 
-/// Refreshes the indicator, but only touches GTK/D-Bus when a value changed.
+/// Refreshes the label, but only touches GTK/D-Bus when the text changed.
 ///
-/// Updating the label and icon unconditionally every 500 ms generates D-Bus
-/// property traffic even when nothing changed; caching the last values keeps
-/// the idle process quiet.
-fn update(indicator: &Indicator, shared: Shared, last_temp: &mut i32, last_icon: &mut i32) {
-    let cpu_temp = shared.cpu_temp();
-    if cpu_temp != *last_temp {
-        indicator.set_label(&format!("{cpu_temp}℃"), "XXXXXX");
-        *last_temp = cpu_temp;
-    }
+/// Updating the label unconditionally every 500 ms generates D-Bus property
+/// traffic even when nothing changed; caching the last value keeps the idle
+/// process quiet.
+fn update(indicator: &Indicator, shared: Shared, last_label: &mut String) {
+    let label = format!("{}℃ {}%", shared.cpu_temp(), shared.fan_duty());
 
-    let load = shared.fan_rpms() as f64 / ec::MAX_FAN_RPM * 100.0;
-    // Clamp so a spurious EC reading cannot produce a nonexistent icon name.
-    let load_rounded = ((load / 5.0).round() * 5.0).clamp(0.0, 100.0) as i32;
-    if load_rounded != *last_icon {
-        indicator.set_icon(&format!("brasero-disc-{load_rounded:02}"));
-        *last_icon = load_rounded;
+    if label != *last_label {
+        indicator.set_label(&label, "XXXXXXXX");
+        *last_label = label;
     }
 }
 
