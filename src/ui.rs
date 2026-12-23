@@ -23,7 +23,7 @@ use crate::{AppError, APP_ID};
 /// How often the indicator label is refreshed.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Standard icon from the freedesktop theme, available on both Ubuntu and Fedora.
+/// Standard icon from the freedesktop theme, available on Ubuntu, Fedora and Arch.
 const INDICATOR_ICON: &str = "media-optical";
 
 /// How often the UI checks whether the worker process is still alive.

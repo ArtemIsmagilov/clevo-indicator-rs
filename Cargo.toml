@@ -15,9 +15,7 @@ path = "src/main.rs"
 libc = "0.2"
 gtk = "0.18"
 
-# `appindicator3` defaults to the maintained Ayatana backend, which is
-# packaged by both Ubuntu/Debian and Fedora. The `original` feature would
-# require the deprecated libappindicator3 instead.
+# `appindicator3` uses the maintained Ayatana AppIndicator backend.
 appindicator3 = { version = "0.3", default-features = false, features = ["v0_5"] }
 
 env_logger = "0.11"

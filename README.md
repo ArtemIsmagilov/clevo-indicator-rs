@@ -2,8 +2,8 @@ Clevo Fan Control Indicator for Linux — Rust port
 =================================================
 
 Rust-переписывание [clevo-indicator](https://github.com/SkyLandTW/clevo-indicator):
-индикатор в трее Linux (Ubuntu/Debian и Fedora) для управления вентиляторами
-ноутбуков Clevo через Embedded Controller (EC).
+индикатор в трее Linux (Ubuntu/Debian, Fedora и Arch Linux) для управления
+вентиляторами ноутбуков Clevo через Embedded Controller (EC).
 
 Программа показывает температуру CPU и текущий duty вентиляторов в подписи
 индикатора и позволяет переключаться между автоматическим и ручным режимом
@@ -98,13 +98,27 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 sudo dnf install gcc pkgconf-pkg-config gtk3-devel libayatana-appindicator-gtk3-devel
 ```
 
-В Fedora также понадобится расширение GNOME для индикаторов в трее.
-Установите и включите его:
+Arch Linux:
 
 ```shell
-sudo dnf install gnome-shell-extension-appindicator
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+sudo pacman -S --needed base-devel pkgconf gtk3 libayatana-appindicator
+```
 
-# включить расширение (UUID из пакета Fedora)
+`base-devel` в Arch устанавливается группой пакетов; `pkgconf` обычно уже
+входит в неё. Пакет `libayatana-appindicator` даёт
+`ayatana-appindicator3-0.1.pc`, который нужен для сборки.
+
+В Fedora и Arch (GNOME) также понадобится расширение GNOME для индикаторов в
+трее. Установите и включите его:
+
+```shell
+# Fedora
+sudo dnf install gnome-shell-extension-appindicator
+# Arch Linux
+sudo pacman -S --needed gnome-shell-extension-appindicator
+
+# включить расширение (UUID одинаковый в обоих дистрибутивах)
 gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com
 
 # проверить, что оно включено
@@ -126,9 +140,9 @@ gnome-extensions list --enabled | grep appindicatorsupport
 * посмотрите состояние расширения:
   `gnome-extensions info appindicatorsupport@rgcjonas.gmail.com`.
   Если расширение помечено как несовместимое с версией GNOME, обновите
-  пакет (`sudo dnf upgrade gnome-shell-extension-appindicator`) или
-  установите актуальную версию AppIndicator and KStatusNotifierItem Support
-  с extensions.gnome.org.
+  пакет (`sudo dnf upgrade gnome-shell-extension-appindicator` в Fedora,
+  `sudo pacman -Syu` в Arch) или установите актуальную версию AppIndicator
+  and KStatusNotifierItem Support с extensions.gnome.org.
 
 Установка (setuid-root)
 -----------------------
@@ -144,8 +158,10 @@ make install
 ```
 
 `make install` даёт бинарнику setuid-root и группу вызывающего пользователя
-(через `SUDO_USER`/`USER`), поэтому установка работает и в Ubuntu, и в Fedora.
-Группу можно задать явно: `make install INSTALL_GROUP=wheel`.
+(через `SUDO_USER`/`USER`), поэтому установка работает в Ubuntu, Fedora и Arch.
+Группу можно задать явно, например `make install INSTALL_GROUP=wheel`. Если
+вместо `sudo` используется другая утилита, её можно указать через
+`make install SUDO=doas`.
 
 Удалить установленный бинарник:
 

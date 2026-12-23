@@ -303,7 +303,7 @@ fn check_proc_instances(proc_name: &str) -> i32 {
 
 /// Checks whether a `/proc/<pid>/comm` line equals `proc_name`.
 fn comm_matches(comm: &str, proc_name: &str) -> bool {
-    comm.trim_end_matches(|c| c == '\n' || c == '\0') == proc_name
+    comm.trim_end_matches(['\n', '\0']) == proc_name
 }
 
 #[cfg(test)]
